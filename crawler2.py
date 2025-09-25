@@ -57,10 +57,13 @@ class WebCrawler:
             if parsed.netloc != self.start_domain:
                 return False
             
-            # Skip common file extensions except PDFs (we'll handle PDFs)
+            # Skip common file extensions except PDFs and document viewers
             skip_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.zip', 
                              '.doc', '.docx', '.xls', '.xlsx', '.mp4', '.mp3', 
                              '.avi', '.mov', '.wmv'}
+            
+            # Don't skip URLs that might be document viewers or PDFs
+            # These often don't have file extensions but serve documents
             if any(url.lower().endswith(ext) for ext in skip_extensions):
                 return False
             
@@ -144,13 +147,15 @@ class WebCrawler:
             response = self.session.get(url, timeout=10)
             response.raise_for_status()
             
-            # Handle PDF files
-            if url.lower().endswith('.pdf'):
+            content_type = response.headers.get('content-type', '').lower()
+            
+            # Handle PDF files (both direct PDFs and PDF responses)
+            if url.lower().endswith('.pdf') or 'application/pdf' in content_type:
                 pdf_text = self.extract_pdf_text(response)
                 if pdf_text:
                     content = {
                         'url': url,
-                        'title': url.split('/')[-1],  # Use filename as title
+                        'title': url.split('/')[-1] if url.endswith('.pdf') else 'PDF Document',
                         'description': 'PDF Document',
                         'headings': [],
                         'full_text': pdf_text,
@@ -159,19 +164,19 @@ class WebCrawler:
                     return content, []  # PDFs don't contain links to follow
                 return None, []
             
-            # Check if it's HTML content
-            content_type = response.headers.get('content-type', '').lower()
-            if 'text/html' not in content_type:
-                self.logger.warning(f"Skipping non-HTML content: {url}")
-                return None, []
+            # Handle HTML content (including document viewers that return HTML)
+            if 'text/html' in content_type or not content_type:
+                soup = BeautifulSoup(response.content, 'html.parser')
+                
+                # Extract content and links
+                content = self.extract_content(soup, url)
+                links = self.extract_links(soup, url)
+                
+                return content, links
             
-            soup = BeautifulSoup(response.content, 'html.parser')
-            
-            # Extract content and links
-            content = self.extract_content(soup, url)
-            links = self.extract_links(soup, url)
-            
-            return content, links
+            # Skip other content types
+            self.logger.warning(f"Skipping unsupported content type {content_type}: {url}")
+            return None, []
             
         except requests.RequestException as e:
             self.logger.error(f"Error crawling {url}: {e}")
