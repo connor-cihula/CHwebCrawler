@@ -1,0 +1,326 @@
+import requests
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, urlparse
+import time
+import json
+from collections import deque
+import logging
+from typing import Dict, List, Set
+import re
+import PyPDF2
+from io import BytesIO
+
+# Global configuration
+MAX_DEPTH = 3  # Change this to control crawling depth
+
+class WebCrawler:
+    def __init__(self, start_url: str, max_pages: int = 100):
+        """
+        Initialize the web crawler.
+        
+        Args:
+            start_url: The starting URL to crawl
+            max_pages: Maximum number of pages to crawl
+        """
+        self.start_url = start_url
+        self.max_pages = max_pages
+        
+        # Extract domain from start URL
+        self.start_domain = urlparse(start_url).netloc
+        
+        # Data structures for crawling
+        self.visited_urls: Set[str] = set()
+        self.crawled_data: List[Dict] = []
+        self.url_queue = deque([(start_url, 0)])  # (url, depth)
+        
+        # Setup session with headers
+        self.session = requests.Session()
+        self.session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Web Crawler) AppleWebKit/537.36'
+        })
+        
+        # Setup logging
+        logging.basicConfig(level=logging.INFO, 
+                          format='%(asctime)s - %(levelname)s - %(message)s')
+        self.logger = logging.getLogger(__name__)
+
+    def is_valid_url(self, url: str) -> bool:
+        """Check if URL is valid and should be crawled."""
+        try:
+            parsed = urlparse(url)
+            
+            # Check if it's a valid HTTP/HTTPS URL
+            if parsed.scheme not in ['http', 'https']:
+                return False
+            
+            # Only crawl same domain
+            if parsed.netloc != self.start_domain:
+                return False
+            
+            # Skip common file extensions except PDFs (we'll handle PDFs)
+            skip_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.zip', 
+                             '.doc', '.docx', '.xls', '.xlsx', '.mp4', '.mp3', 
+                             '.avi', '.mov', '.wmv'}
+            if any(url.lower().endswith(ext) for ext in skip_extensions):
+                return False
+            
+            return True
+        except:
+            return False
+
+    def extract_pdf_text(self, response) -> str:
+        """Extract text from PDF content."""
+        try:
+            pdf_file = BytesIO(response.content)
+            pdf_reader = PyPDF2.PdfReader(pdf_file)
+            
+            text = ""
+            for page in pdf_reader.pages:
+                text += page.extract_text() + "\n"
+            
+            return text.strip()
+        except Exception as e:
+            self.logger.error(f"Error extracting PDF text: {e}")
+            return ""
+
+    def extract_links(self, soup: BeautifulSoup, base_url: str) -> List[str]:
+        """Extract all valid links from the page."""
+        links = []
+        
+        for link in soup.find_all('a', href=True):
+            href = link['href']
+            # Convert relative URLs to absolute
+            full_url = urljoin(base_url, href)
+            
+            if self.is_valid_url(full_url) and full_url not in self.visited_urls:
+                links.append(full_url)
+        
+        return links
+
+    def extract_content(self, soup: BeautifulSoup, url: str) -> Dict:
+        """Extract all text content from the page."""
+        # Get title
+        title = soup.find('title')
+        title_text = title.get_text().strip() if title else ''
+        
+        # Get meta description
+        meta_desc = soup.find('meta', attrs={'name': 'description'})
+        description = meta_desc.get('content', '') if meta_desc else ''
+        
+        # Remove script and style elements
+        for script in soup(["script", "style", "nav", "footer", "aside"]):
+            script.decompose()
+        
+        # Extract ALL text content
+        all_text = soup.get_text()
+        
+        # Clean up the text - remove extra whitespace and empty lines
+        lines = [line.strip() for line in all_text.splitlines()]
+        clean_text = '\n'.join(line for line in lines if line)
+        
+        # Get headings separately for structure
+        headings = []
+        for i in range(1, 7):  # h1 to h6
+            for heading in soup.find_all(f'h{i}'):
+                headings.append({
+                    'level': i,
+                    'text': heading.get_text().strip()
+                })
+        
+        return {
+            'url': url,
+            'title': title_text,
+            'description': description,
+            'headings': headings,
+            'full_text': clean_text,
+            'word_count': len(clean_text.split()) if clean_text else 0
+        }
+
+    def crawl_page(self, url: str) -> tuple:
+        """Crawl a single page and return (content, links)."""
+        try:
+            self.logger.info(f"Crawling: {url}")
+            
+            response = self.session.get(url, timeout=10)
+            response.raise_for_status()
+            
+            # Handle PDF files
+            if url.lower().endswith('.pdf'):
+                pdf_text = self.extract_pdf_text(response)
+                if pdf_text:
+                    content = {
+                        'url': url,
+                        'title': url.split('/')[-1],  # Use filename as title
+                        'description': 'PDF Document',
+                        'headings': [],
+                        'full_text': pdf_text,
+                        'word_count': len(pdf_text.split()) if pdf_text else 0
+                    }
+                    return content, []  # PDFs don't contain links to follow
+                return None, []
+            
+            # Check if it's HTML content
+            content_type = response.headers.get('content-type', '').lower()
+            if 'text/html' not in content_type:
+                self.logger.warning(f"Skipping non-HTML content: {url}")
+                return None, []
+            
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            # Extract content and links
+            content = self.extract_content(soup, url)
+            links = self.extract_links(soup, url)
+            
+            return content, links
+            
+        except requests.RequestException as e:
+            self.logger.error(f"Error crawling {url}: {e}")
+            return None, []
+        except Exception as e:
+            self.logger.error(f"Unexpected error crawling {url}: {e}")
+            return None, []
+
+    def crawl(self):
+        """Main crawling method."""
+        self.logger.info(f"Starting crawl from: {self.start_url}")
+        self.logger.info(f"Max depth: {MAX_DEPTH}, Max pages: {self.max_pages}")
+        
+        pages_crawled = 0
+        
+        while self.url_queue and pages_crawled < self.max_pages:
+            current_url, depth = self.url_queue.popleft()
+            
+            # Skip if already visited or depth exceeded
+            if current_url in self.visited_urls or depth > MAX_DEPTH:
+                continue
+            
+            # Mark as visited
+            self.visited_urls.add(current_url)
+            
+            # Crawl the page
+            content, links = self.crawl_page(current_url)
+            
+            if content:
+                content['depth'] = depth
+                content['crawl_timestamp'] = time.time()
+                self.crawled_data.append(content)
+                pages_crawled += 1
+                
+                self.logger.info(f"Extracted {content['word_count']} words from {current_url}")
+                
+                # Add new links to queue if not at max depth
+                if depth < MAX_DEPTH:
+                    for link in links:
+                        if link not in self.visited_urls:
+                            self.url_queue.append((link, depth + 1))
+            
+            # No delay - crawl as fast as possible
+        
+        self.logger.info(f"Crawl completed. Processed {pages_crawled} pages.")
+
+    def save_to_json(self, filename: str = 'crawl_results.json'):
+        """Save crawled data to JSON file."""
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'crawl_info': {
+                        'start_url': self.start_url,
+                        'max_depth': MAX_DEPTH,
+                        'total_pages': len(self.crawled_data),
+                        'crawl_date': time.ctime()
+                    },
+                    'pages': self.crawled_data
+                }, f, indent=2, ensure_ascii=False)
+            
+            self.logger.info(f"JSON results saved to {filename}")
+        except Exception as e:
+            self.logger.error(f"Error saving JSON results: {e}")
+
+    def save_to_text(self, filename: str = 'crawl_results.txt'):
+        """Save crawled data to a readable text file."""
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(f"WEB CRAWL RESULTS\n")
+                f.write(f"{'='*50}\n")
+                f.write(f"Start URL: {self.start_url}\n")
+                f.write(f"Max Depth: {MAX_DEPTH}\n")
+                f.write(f"Total Pages: {len(self.crawled_data)}\n")
+                f.write(f"Crawl Date: {time.ctime()}\n")
+                f.write(f"{'='*50}\n\n")
+                
+                for i, page in enumerate(self.crawled_data, 1):
+                    f.write(f"PAGE {i}: {page['title']}\n")
+                    f.write(f"URL: {page['url']}\n")
+                    f.write(f"Depth: {page['depth']}\n")
+                    f.write(f"Word Count: {page['word_count']}\n")
+                    
+                    if page['description']:
+                        f.write(f"Description: {page['description']}\n")
+                    
+                    if page['headings']:
+                        f.write(f"\nHeadings:\n")
+                        for heading in page['headings']:
+                            f.write(f"  H{heading['level']}: {heading['text']}\n")
+                    
+                    f.write(f"\nFull Text Content:\n")
+                    f.write(f"{'-'*30}\n")
+                    f.write(f"{page['full_text']}\n")
+                    f.write(f"\n{'='*80}\n\n")
+            
+            self.logger.info(f"Text results saved to {filename}")
+        except Exception as e:
+            self.logger.error(f"Error saving text results: {e}")
+
+    def save_results(self, json_filename: str = 'crawl_results.json', 
+                    text_filename: str = 'crawl_results.txt'):
+        """Save results in both JSON and text formats."""
+        self.save_to_json(json_filename)
+        self.save_to_text(text_filename)
+
+    def get_summary(self) -> Dict:
+        """Get a summary of the crawl results."""
+        if not self.crawled_data:
+            return {'message': 'No data crawled'}
+        
+        total_words = sum(page['word_count'] for page in self.crawled_data)
+        domains = set(urlparse(page['url']).netloc for page in self.crawled_data)
+        
+        return {
+            'total_pages': len(self.crawled_data),
+            'total_words': total_words,
+            'unique_domains': len(domains),
+            'domains': list(domains),
+            'avg_words_per_page': total_words / len(self.crawled_data) if self.crawled_data else 0
+        }
+
+
+# Example usage
+if __name__ == "__main__":
+    # Configuration - Change MAX_DEPTH at the top of the file
+    START_URL = "https://www.provo.gov/"  # Replace with your target URL
+    MAX_PAGES = 100
+    
+    # Create and run crawler
+    crawler = WebCrawler(
+        start_url=START_URL,
+        max_pages=MAX_PAGES
+    )
+    
+    # Start crawling
+    crawler.crawl()
+    
+    # Save results in both formats
+    crawler.save_results('my_crawl_results.json', 'my_crawl_results.txt')
+    
+    # Print summary
+    summary = crawler.get_summary()
+    print("\nCrawl Summary:")
+    print(f"Pages crawled: {summary['total_pages']}")
+    print(f"Total words extracted: {summary['total_words']}")
+    print(f"Average words per page: {summary['avg_words_per_page']:.1f}")
+    
+    # Print first few results
+    print("\nFirst few pages:")
+    for i, page in enumerate(crawler.crawled_data[:3]):
+        print(f"{i+1}. {page['title']} ({page['url']})")
+        print(f"   Words: {page['word_count']}, Headings: {len(page['headings'])}")
