@@ -11,7 +11,7 @@ import PyPDF2
 from io import BytesIO
 
 # Global configuration
-MAX_DEPTH = 3  # Change this to control crawling depth
+MAX_DEPTH = 10  # Change this to control crawling depth
 
 class WebCrawler:
     def __init__(self, start_url: str, max_pages: int = 100):
@@ -276,11 +276,94 @@ class WebCrawler:
         except Exception as e:
             self.logger.error(f"Error saving text results: {e}")
 
+    def chunk_text(self, text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+        """Split text into overlapping chunks for better RAG performance."""
+        if not text:
+            return []
+        
+        words = text.split()
+        
+        # If text is shorter than chunk size, return as single chunk
+        if len(words) <= chunk_size:
+            return [text]
+        
+        chunks = []
+        start = 0
+        
+        while start < len(words):
+            # Calculate end position
+            end = min(start + chunk_size, len(words))
+            
+            # Extract chunk words
+            chunk_words = words[start:end]
+            chunk_text = ' '.join(chunk_words)
+            
+            # Only add non-empty chunks
+            if chunk_text.strip():
+                chunks.append(chunk_text)
+            
+            # Break if we've reached the end
+            if end >= len(words):
+                break
+            
+            # Move start position with overlap
+            start = end - overlap
+            
+            # Ensure we don't go backwards
+            if start <= 0:
+                start = end
+        
+        return chunks
+
+    def save_for_rag(self, filename: str = 'rag_ready_chunks.json'):
+        """Save data in RAG-optimized format with text chunking."""
+        try:
+            chunk_count = 0
+            with open(filename, 'w', encoding='utf-8') as f:
+                for page in self.crawled_data:
+                    # Split content into chunks for better RAG performance
+                    chunks = self.chunk_text(page['full_text'], chunk_size=1000, overlap=200)
+                    
+                    # Debug logging
+                    original_words = len(page['full_text'].split()) if page['full_text'] else 0
+                    self.logger.info(f"Page '{page['title']}': {original_words} words -> {len(chunks)} chunks")
+                    
+                    for i, chunk in enumerate(chunks):
+                        if chunk.strip():  # Only save non-empty chunks
+                            chunk_word_count = len(chunk.split())
+                            rag_entry = {
+                                'id': f"{abs(hash(page['url']))}_{i}",
+                                'url': page['url'],
+                                'title': page['title'],
+                                'chunk_index': i,
+                                'total_chunks': len(chunks),
+                                'content': chunk.strip(),
+                                'metadata': {
+                                    'word_count': chunk_word_count,
+                                    'depth': page['depth'],
+                                    'page_title': page['title'],
+                                    'source_url': page['url'],
+                                    'headings': [h['text'] for h in page['headings']]
+                                }
+                            }
+                            f.write(json.dumps(rag_entry, ensure_ascii=False) + '\n')
+                            chunk_count += 1
+                            
+                            # Debug: warn about large chunks
+                            if chunk_word_count > 1200:
+                                self.logger.warning(f"Large chunk detected: {chunk_word_count} words in chunk {i} of {page['url']}")
+            
+            self.logger.info(f"RAG-ready data saved to {filename} ({chunk_count} total chunks)")
+        except Exception as e:
+            self.logger.error(f"Error saving RAG data: {e}")
+
     def save_results(self, json_filename: str = 'crawl_results.json', 
-                    text_filename: str = 'crawl_results.txt'):
-        """Save results in both JSON and text formats."""
+                    text_filename: str = 'crawl_results.txt', 
+                    rag_filename: str = 'rag_ready_chunks.json'):
+        """Save results in JSON, text, and RAG-optimized formats."""
         self.save_to_json(json_filename)
         self.save_to_text(text_filename)
+        self.save_for_rag(rag_filename)
 
     def get_summary(self) -> Dict:
         """Get a summary of the crawl results."""
@@ -314,8 +397,8 @@ if __name__ == "__main__":
     # Start crawling
     crawler.crawl()
     
-    # Save results in both formats
-    crawler.save_results('my_crawl_results.json', 'my_crawl_results.txt')
+    # Save results in all formats (including RAG-optimized)
+    crawler.save_results('my_crawl_results.json', 'my_crawl_results.txt', 'my_rag_chunks.jsonl')
     
     # Print summary
     summary = crawler.get_summary()
